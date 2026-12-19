@@ -363,6 +363,85 @@ def test_prepare_none_clones_module_repos_without_cloning_or_integrating_nyasu(
     assert not (kernel / "drivers/kernelsu").exists()
 
 
+def test_legacy_setup_module_runs_for_none_root_solution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source_module = tmp_path / "legacy-module"
+    init_repo(
+        source_module,
+        {
+            "module.conf": (
+                "ABK_MODULE_ID=legacy_test\n"
+                "ABK_MODULE_SUPPORTED_STAGES=after_patch,before_build\n"
+            ),
+            "setup.sh": (
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                ': "${KERNEL_ROOT:?}"\n'
+                ': "${DEFCONFIG:?}"\n'
+                'mkdir -p "$KERNEL_ROOT/fs/legacy"\n'
+                'echo ok > "$KERNEL_ROOT/fs/legacy/marker"\n'
+                'printf "CONFIG_LEGACY=y\\n" >> "$DEFCONFIG"\n'
+            ),
+        },
+    )
+    kernel = tmp_path / "kernel"
+    defconfig = kernel / "arch/arm64/configs/gki_defconfig"
+    init_repo(
+        kernel,
+        {
+            "Makefile": "VERSION = 6\nPATCHLEVEL = 1\nSUBLEVEL = 118\n",
+            "drivers/Makefile": "",
+            "fs/Makefile": "",
+            "fs/Kconfig": "",
+            "arch/arm64/configs/gki_defconfig": "CONFIG_BASE=y\n",
+        },
+    )
+    url = "https://example.test/legacy-module.git"
+    original_run = prepare.run
+
+    def run_with_local_module_clone(command: list[str], *, cwd: Path | None = None,
+                                    check: bool = True, env: dict[str, str] | None = None):
+        if command[:2] == ["git", "clone"] and command[-2] == url:
+            shutil.copytree(source_module, Path(command[-1]))
+            return subprocess.CompletedProcess(command, 0, "")
+        return original_run(command, cwd=cwd, check=check, env=env)
+
+    monkeypatch.setattr(prepare, "run", run_with_local_module_clone)
+    monkeypatch.setenv("KERNEL_ROOT", str(kernel))
+    monkeypatch.setenv("DEFCONFIG", str(defconfig))
+    nyasu = tmp_path / "NyaSU"
+
+    prepare.prepare_build(
+        root_solution="None",
+        kernel_root=kernel,
+        nyasu_root=nyasu,
+        modules_input=url,
+        kernel_version="6.1",
+        sub_level="118",
+        worktree_root=tmp_path / "worktrees",
+    )
+
+    assert (kernel / "fs/legacy/marker").read_text(encoding="utf-8") == "ok\n"
+    assert "CONFIG_LEGACY=y" in defconfig.read_text(encoding="utf-8")
+    assert not nyasu.exists()
+
+
+def test_legacy_module_detection_ignores_modern_packs(tmp_path: Path) -> None:
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    (legacy / "module.conf").write_text("ABK_MODULE_ID=legacy_test\n", encoding="utf-8")
+    (legacy / "setup.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    assert prepare.legacy_module_repository(legacy)
+
+    modern = tmp_path / "modern"
+    modern.mkdir()
+    (modern / "module.conf").write_text("ABK_MODULE_ID=modern\n", encoding="utf-8")
+    (modern / "setup.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (modern / "module.prop").write_text("id=modern\n", encoding="utf-8")
+    assert not prepare.legacy_module_repository(modern)
+
+
 def test_repeated_build_prunes_stale_module_worktree_branches(tmp_path: Path) -> None:
     nyasu = tmp_path / "NyaSU"
     init_repo(nyasu, {"kernel/Kbuild": "", "kernel/core.c": "base\n"})

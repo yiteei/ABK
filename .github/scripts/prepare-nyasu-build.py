@@ -36,11 +36,13 @@ class ModulePack:
     declarative: bool = False
 
 
-def run(command: list[str], *, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+def run(command: list[str], *, cwd: Path | None = None, check: bool = True,
+        env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
             command,
             cwd=cwd,
+            env=env,
             check=check,
             text=True,
             stdout=subprocess.PIPE,
@@ -338,6 +340,58 @@ def discover_packs(
             f"模块仓库没有可用的 {expected}（仓库根或其直接子目录均未找到）: {repository_url}"
         )
     return packs
+
+
+def legacy_module_repository(repository_root: Path) -> bool:
+    """Recognize the retired setup.sh + module.conf external module contract."""
+    if any((repository_root / name).exists() for name in ("module.prop", "patchpack.json", "hooks.toml")):
+        return False
+    if (repository_root / "patches").is_dir():
+        return False
+    setup = repository_root / "setup.sh"
+    conf = repository_root / "module.conf"
+    if not (setup.is_file() and conf.is_file()):
+        return False
+    return re.search(r"^ABK_MODULE_ID=", conf.read_text(encoding="utf-8", errors="replace"), re.M) is not None
+
+
+def run_legacy_modules(
+    modules: list[tuple[Path, str]],
+    *,
+    kernel_root: Path,
+    kernel_version: str,
+    sub_level: str,
+    root_solution: str,
+) -> None:
+    if not modules:
+        return
+    env = dict(os.environ)
+    env["KERNEL_ROOT"] = str(kernel_root)
+    if not env.get("DEFCONFIG"):
+        candidates = (
+            kernel_root / "common/arch/arm64/configs/gki_defconfig",
+            kernel_root / "arch/arm64/configs/gki_defconfig",
+        )
+        for candidate in candidates:
+            if candidate.is_file():
+                env["DEFCONFIG"] = str(candidate)
+                break
+        else:
+            raise BuildPreparationError("旧版外部模块需要 DEFCONFIG，但未找到 gki_defconfig")
+    env.setdefault("CUSTOM_EXTERNAL_MODULE_STAGE", "after_patch")
+    env.setdefault("ABK_BUILD_KERNEL_VERSION", kernel_version)
+    env.setdefault("ABK_BUILD_SUB_LEVEL", sub_level)
+    env.setdefault("ABK_BUILD_KSU_VARIANT", root_solution)
+    android = env.get("ABK_INPUT_ANDROID_VERSION") or env.get("ANDROID_VERSION")
+    if android:
+        env.setdefault("ABK_BUILD_ANDROID_VERSION", android)
+    for repository_root, url in modules:
+        print(f"旧版外部模块: 执行 setup.sh {url}", flush=True)
+        module_env = dict(env, ABK_MODULE_ENTRY_KIND="module",
+                          ABK_MODULE_GROUP_REPO_URL="", ABK_MODULE_CHILD_ID="")
+        result = run(["bash", str(repository_root / "setup.sh")], cwd=repository_root, env=module_env)
+        if result.stdout:
+            print(result.stdout, end="", flush=True)
 
 
 def read_sublevel(kernel_root: Path) -> str:
@@ -683,7 +737,7 @@ def checkout_provider(variant: str, destination: Path) -> tuple[Path, str]:
         raise BuildPreparationError(f"{variant} 源码地址或提交无效")
     if destination.exists() or destination.is_symlink():
         raise BuildPreparationError(f"Root 源码目录已存在: {destination}")
-    run(["git", "clone", "--no-checkout", "--single-branch", "--branch", "main", url, str(destination)])
+    run(["git", "clone", "--no-checkout", url, str(destination)])
     git(destination, "checkout", "-B", "main", commit)
     if git(destination, "rev-parse", "HEAD").strip() != commit:
         raise BuildPreparationError(f"{variant} 源码版本不匹配")
@@ -1008,17 +1062,19 @@ def prepare_build(
         provider_pack, url = checkout_provider(root_solution, provider)
         module_repositories.append((provider_pack, url))
     module_repositories.extend(builtin_repositories())
-    packs = [
-        pack
-        for repository_root, url in module_repositories
-        for pack in discover_packs(repository_root, url, root_solution=root_solution)
-    ]
+    packs = []
+    legacy_modules: list[tuple[Path, str]] = []
+    for repository_root, url in module_repositories:
+        if legacy_module_repository(repository_root):
+            legacy_modules.append((repository_root, url))
+        else:
+            packs.extend(discover_packs(repository_root, url, root_solution=root_solution))
     target = os.getenv("ABK_TARGET", "gki")
     packs = resolve_dependencies(packs, target, root_solution)
     catalog = resolve_catalog(packs, target, root_solution, kernel_version, provider_pack)
     print("构建模块:", ", ".join(f"{m.kind}/{m.module_id}" for m in catalog))
 
-    if not packs and active_nyasu_root is None:
+    if not packs and not legacy_modules and active_nyasu_root is None:
         print("None Root 方案未选择外部模块，跳过模块补丁准备")
         return
 
@@ -1066,6 +1122,8 @@ def prepare_build(
         )
     else:
         print(f"None Root 方案已应用 {len(packs)} 个模块的 Linux 补丁; kernel={kernel_version}.{current_sublevel}")
+    run_legacy_modules(legacy_modules, kernel_root=kernel_root, kernel_version=kernel_version,
+                       sub_level=current_sublevel, root_solution=root_solution)
 
 
 def overlay_index(version=3) -> str:
